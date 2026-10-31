@@ -122,6 +122,7 @@ scan_speed_nm_per_min = 600.0
                     "measure_next_uvvis_sample",
                     "remeasure_uvvis_sample",
                     "recover_uvvis_spectrum_result",
+                    "prepare_uvvis_batch_recovery",
                     "recover_uvvis_photometric_pre_acquisition",
                     "get_uvvis_batch_status",
                     "restart_uvvis_batch",

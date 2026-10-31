@@ -604,6 +604,8 @@ class SpectrumBatchController:
             "message": str(error),
             "at_utc": _utc_now(),
         }
+        if isinstance(error, LabSolutionsCommandError):
+            manifest["last_error"]["feedback"] = _feedback_record(error.feedback)
         self._write_manifest(manifest)
         if terminal_rejection:
             self._clear_active(str(manifest["batch_id"]))
@@ -1220,6 +1222,23 @@ class SpectrumBatchController:
                 correction_completed = False
                 try:
                     with client.workflow_session():
+                        if (manifest.get("preparation") or {}).get("close_before_reload"):
+                            if runtime_ready.process_id != manifest["preparation"].get("runtime_process_id"):
+                                raise SpectrumBatchError("runtime changed before closing unsaved preparation; reconcile first")
+                            self._append_feedback(manifest, client.send_command(320), phase="baseline_preparation_recovery_save")
+                            self._append_feedback(manifest, client.send_command(321), phase="baseline_preparation_recovery_close")
+                            manifest["preparation"].pop("close_before_reload", None)
+                            self._write_manifest(manifest)
+                        if (manifest.get("preparation") or {}).get("status") == "RELOAD_REQUIRED":
+                            if mode == "photometric":
+                                target = self._manifest_path(batch_id).parent / "preparation" / f"operator_{uuid.uuid4().hex}.vphd"
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                feedback = client.send_command(300, ParameterFileName=methods[0], DataFileName=target)
+                                manifest["preparation"] = {"method_file": str(methods[0]), "data_file": str(target), "status": "OPEN"}
+                            else:
+                                feedback = client.send_command(100, ParameterFileName=methods[0])
+                                manifest["preparation"] = {"status": "OPEN"}
+                            self._append_feedback(manifest, feedback, phase="baseline_correction:operator_reload")
                         try:
                             feedback = client.send_command(21, CorrectionType=1)
                         except LabSolutionsCommandError as exc:
@@ -1231,20 +1250,29 @@ class SpectrumBatchController:
                             # Reload the verified batch method once and retry the
                             # still-authorized blank correction; never retry other
                             # instrument failures or measurement commands.
-                            if mode != "spectrum" or exc.feedback.return_code != -1001:
+                            if mode not in {"spectrum", "photometric"} or exc.feedback.return_code != -1001:
                                 raise
                             self._append_feedback(
                                 manifest,
                                 exc.feedback,
                                 phase="baseline_correction:method_not_loaded",
                             )
-                            self._append_feedback(
-                                manifest,
-                                client.send_command(
-                                    100, ParameterFileName=methods[0]
-                                ),
-                                phase="baseline_correction:method_reload",
-                            )
+                            if mode == "photometric":
+                                # A fresh preparation file preserves any previous
+                                # baseline file and all completed sample results.
+                                preparation_file = self._manifest_path(batch_id).parent / "preparation" / f"baseline_recovery_{uuid.uuid4().hex}.vphd"
+                                preparation_file.parent.mkdir(parents=True, exist_ok=True)
+                                reloaded = client.send_command(
+                                    300, ParameterFileName=methods[0],
+                                    DataFileName=preparation_file,
+                                )
+                                manifest["preparation"] = {
+                                    "method_file": str(methods[0]),
+                                    "data_file": str(preparation_file), "status": "OPEN",
+                                }
+                            else:
+                                reloaded = client.send_command(100, ParameterFileName=methods[0])
+                            self._append_feedback(manifest, reloaded, phase="baseline_correction:method_reload")
                             prompt_dismissed = runtime_manager.dismiss_parameter_change_baseline_prompt(
                                 wait_seconds=min(
                                     2.0,
@@ -1271,9 +1299,19 @@ class SpectrumBatchController:
                             manifest, feedback, phase="baseline_correction"
                         )
                         if mode == "photometric":
+                            try:
+                                closed = client.send_command(321)
+                            except LabSolutionsCommandError as exc:
+                                if exc.feedback.return_code != -1603:
+                                    raise
+                                # Manual 5.13.4/5.13.5: a modified preparation
+                                # must be saved before closing. Never discard it.
+                                self._append_feedback(manifest, exc.feedback, phase="baseline_preparation_unsaved")
+                                self._append_feedback(manifest, client.send_command(320), phase="baseline_preparation_save")
+                                closed = client.send_command(321)
                             self._append_feedback(
                                 manifest,
-                                client.send_command(321),
+                                closed,
                                 phase="baseline_preparation_close",
                             )
                             if isinstance(manifest.get("preparation"), dict):
@@ -2186,6 +2224,103 @@ class SpectrumBatchController:
             raise SpectrumBatchError(
                 "another process is changing the UV-Vis batch state"
             ) from exc
+
+    def prepare_operator_recovery(
+        self, batch_id: str, *, recovery_confirmed: bool,
+        expected_updated_at: str, student_id: str, experiment_name: str, session_id: str,
+    ) -> dict[str, Any]:
+        """Return an idle batch to blank placement, without operating hardware.
+
+        Explicit acquisition rejection can be retried; missing acknowledgements
+        and existing result artifacts require reconciliation instead. Successful
+        samples remain intact. A new path prevents late writes from an old attempt
+        from being mistaken for the next measurement.
+        """
+        if recovery_confirmed is not True:
+            raise SpectrumBatchError("recovery_confirmed must be true")
+        with self._lock():
+            manifest = self._read_json(self._manifest_path(batch_id))
+            self._validate_batch_owner(manifest, student_id=student_id,
+                experiment_name=experiment_name, session_id=session_id)
+            self._require_active(manifest)
+            if not expected_updated_at or manifest.get("updated_at_utc") != expected_updated_at:
+                raise SpectrumBatchError("batch changed; refresh before recovery")
+            state = manifest.get("state")
+            if state not in {"WAITING_FOR_SAMPLE", "WAITING_FOR_BLANK", "RECOVERY_REQUIRED"}:
+                raise SpectrumBatchError("batch is not idle and recoverable")
+            if manifest.get("pending_remeasurement"):
+                raise SpectrumBatchError("completed-sample remeasurement requires reconciliation")
+            self._validate_methods(manifest)
+            sample = manifest["samples"][int(manifest["next_sample_index"])]
+            failure = manifest.get("last_error") or {}
+            close_unsaved = (
+                str(manifest.get("mode")) == "photometric"
+                and failure.get("type") == "LabSolutionsCommandError"
+                and failure.get("operation") == "correct_baseline"
+                and (failure.get("feedback") or {}).get("command") == 321
+                and (failure.get("feedback") or {}).get("return_code") == -1603
+                and (manifest.get("preparation") or {}).get("status") == "OPEN"
+                and bool(manifest.get("commands"))
+                and manifest["commands"][-1].get("phase") == "baseline_correction"
+                and manifest["commands"][-1].get("command") == 21
+                and manifest["commands"][-1].get("return_code") == 0
+            )
+            if state == "RECOVERY_REQUIRED":
+                # Older manifests stored the exact SDK exception but no feedback.
+                match = re.fullmatch(r"LabSolutions command (21|111|311) failed with Return=(-\d+): .+",
+                                     str(failure.get("message", "")), re.DOTALL)
+                if not close_unsaved and (failure.get("type") != "LabSolutionsCommandError" or not match):
+                    raise SpectrumBatchError("no explicit failed acquisition acknowledgement; reconcile first")
+                command = int(match.group(1)) if match else 321
+                if not close_unsaved and failure.get("operation") != ("correct_baseline" if command == 21 else f"measure:{sample['sample_id']}"):
+                    raise SpectrumBatchError("failure does not belong to the current operation")
+            client = self._client(str(manifest["mode"]))
+            with client.workflow_session():
+                if client.command_path.exists() or client.recovery_path.exists():
+                    raise SpectrumBatchError("instrument command is pending or outcome is unknown")
+                if sample.get("status") == "COMPLETED" or sample.get("completed_segments") or any(
+                    sample.get(k) for k in ("result", "raw_data", "export")
+                ):
+                    raise SpectrumBatchError("sample has result evidence; reconcile instead of repeating")
+                paths = sample.get("paths", {})
+                candidates = [paths.get(k) for k in ("raw_data_file", "merged_csv_file", "result_json_file", "plot_file", "manifest_file")]
+                candidates += list(paths.get("raw_data_files", []))
+                if any(p and Path(p).exists() for p in candidates):
+                    raise SpectrumBatchError("sample files exist; reconcile instead of repeating")
+                attempt = uuid.uuid4().hex[:10]
+                old_sample = copy.deepcopy(sample)
+                raw_files = []
+                for segment in sample.get("segments", []):
+                    old = Path(segment["raw_data_file"])
+                    new = old.with_name(f"{old.stem}_retry_{attempt}{old.suffix}")
+                    segment["raw_data_file"] = str(new)
+                    raw_files.append(str(new))
+                if raw_files:
+                    paths["raw_data_files"] = raw_files
+                    paths["raw_data_file"] = raw_files[0]
+                elif paths.get("raw_data_file"):
+                    old = Path(paths["raw_data_file"])
+                    paths["raw_data_file"] = str(old.with_name(f"{old.stem}_retry_{attempt}{old.suffix}"))
+                    paths["raw_data_files"] = [paths["raw_data_file"]]
+                sample["status"] = "PENDING"
+                sample.pop("started_at_utc", None)
+                manifest.setdefault("recovery_history", []).append({
+                    "reason": "operator_return_to_blank", "last_error": failure,
+                    "previous_sample": old_sample, "previous_baseline": copy.deepcopy(manifest.get("baseline")),
+                    "previous_preparation": copy.deepcopy(manifest.get("preparation")),
+                    "at_utc": _utc_now(),
+                })
+                manifest["last_error"] = None
+                manifest["baseline"] = {"policy": "new", "status": "PENDING"}
+                manifest["preparation"] = {"status": "RELOAD_REQUIRED"}
+                if close_unsaved:
+                    manifest["preparation"].update(close_before_reload=True,
+                        runtime_process_id=manifest["runtime"]["process_id"])
+                manifest["state"] = "WAITING_FOR_BLANK"
+                manifest.setdefault("events", []).append({"type": "operator_return_to_blank", "at_utc": _utc_now()})
+                self._write_manifest(manifest)
+                self._set_active(manifest)
+                return self._status(manifest)
 
     def recover_photometric_pre_acquisition(
         self,

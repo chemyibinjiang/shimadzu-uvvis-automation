@@ -1415,6 +1415,27 @@ def create_mcp_server(
         )
 
     @server.tool(
+        name="prepare_uvvis_batch_recovery",
+        title="Return an idle UV-Vis batch to blank placement",
+        description="Explicitly prepare recovery after acknowledged failure or return to blank correction. Preserves completed results; sends no instrument commands. Unknown outcomes and existing result files must be reconciled first.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+        structured_output=True,
+    )
+    def prepare_uvvis_batch_recovery(
+        batch_id: str, student_id: str, experiment_name: str, session_id: str,
+        recovery_confirmed: bool, expected_updated_at: str,
+        instrument_job_id: str = "", lease_id: str = "", fencing_token: str = "",
+        request_id: str = "", idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        creds = lease_credentials(student_id=student_id, session_id=session_id, batch_id=batch_id,
+            instrument_job_id=instrument_job_id, lease_id=lease_id, fencing_token=fencing_token,
+            request_id=request_id, idempotency_key=idempotency_key)
+        guard_instrument(student_id, session_id, batch_id, **creds)
+        return batch_controller(load_settings(resolved_config)).prepare_operator_recovery(
+            batch_id, student_id=student_id, experiment_name=experiment_name, session_id=session_id,
+            recovery_confirmed=recovery_confirmed, expected_updated_at=expected_updated_at)
+
+    @server.tool(
         name="recover_uvvis_photometric_pre_acquisition",
         title="Recover Photometric pre-acquisition state",
         description=(

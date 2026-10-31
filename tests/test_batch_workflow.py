@@ -1995,6 +1995,25 @@ directory = "{(root / "outputs").as_posix()}"
             self.assertTrue((published / "result.json").is_file())
             self.assertTrue((published / "result.png").is_file())
 
+
+    def test_photometric_baseline_reloads_missing_method_without_measuring(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            settings = load_settings(self._fixture(root))
+            fake = FakeSpectrumClient(root / "export")
+            runtime = FakeRuntimeManager(root / "control")
+            controller = SpectrumBatchController(settings,
+                client_factory=lambda: fake, runtime_manager_factory=lambda: runtime)
+            plan = build_uvvis_sample_batch_plan(settings, batch_id="photo_reload",
+                samples=[{"sample_name": "sample A", "sample_id": "sample_a"}],
+                reference_name="blank", start_nm=400, stop_nm=700, step_nm=10)
+            controller.start(plan, execution_confirmed=True)
+            fake.missing_method_once = True
+            result = controller.correct_baseline("photo_reload", blank_loaded_confirmed=True)
+            self.assertEqual(result["state"], "WAITING_FOR_SAMPLE")
+            self.assertEqual([c for c, _ in fake.commands], [300, 21, 300, 21, 321])
+            self.assertNotEqual(fake.commands[0][1]["DataFileName"], fake.commands[2][1]["DataFileName"])
+
     def test_completed_photometric_segment_is_not_measured_again(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
