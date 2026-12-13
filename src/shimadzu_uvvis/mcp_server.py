@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, TypedDict
+from typing import Any, Callable, Literal, Mapping, NotRequired, TypedDict
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -57,6 +58,8 @@ class SampleBatchItem(TypedDict):
 
     sample_name: str
     sample_id: str
+    sample_role: NotRequired[Literal["standard", "unknown"]]
+    concentration: NotRequired[float]
 
 
 def _batch_identifier(value: object, name: str) -> str:
@@ -217,7 +220,9 @@ def _measurement_command_plan(
                 {
                     "command": 211,
                     "name": "quantitation_measurement",
-                    "parameters": measurement_parameters,
+                    # The supported quantitation method uses a single cell.
+                    # MeasurementMode and Discharge belong to optional accessories.
+                    "parameters": {},
                 },
                 {"command": 220, "name": "save_quantitation_data", "parameters": {}},
                 {"command": 221, "name": "close_quantitation_data", "parameters": {}},
@@ -429,7 +434,7 @@ def build_uvvis_sample_batch_plan(
     settings: ControlSettings,
     *,
     batch_id: str,
-    samples: list[Mapping[str, str]],
+    samples: list[Mapping[str, Any]],
     reference_name: str,
     mode: PlanningMode = "auto",
     measurement_purpose: MeasurementPurpose = "measurement",
@@ -466,7 +471,7 @@ def build_uvvis_sample_batch_plan(
     for index, sample in enumerate(samples):
         if not isinstance(sample, Mapping):
             raise MeasurementPlanError(f"samples[{index}] must be an object")
-        unexpected = sorted(set(sample) - {"sample_name", "sample_id"})
+        unexpected = sorted(set(sample) - {"sample_name", "sample_id", "sample_role", "concentration"})
         if unexpected:
             raise MeasurementPlanError(
                 f"samples[{index}] contains unsupported fields: {', '.join(unexpected)}"
@@ -496,6 +501,31 @@ def build_uvvis_sample_batch_plan(
         duration_seconds=duration_seconds,
     )
     selected_mode = measurement["mode"]
+    quantitation_rows = []
+    known_concentrations: set[float] = set()
+    unknown_count = 0
+    for index, sample in enumerate(samples):
+        if selected_mode != "quantitation":
+            if "sample_role" in sample or "concentration" in sample:
+                raise MeasurementPlanError("Standard sample metadata requires Quantitation mode")
+            continue
+        role = sample.get("sample_role", "unknown")
+        if role not in ("standard", "unknown"):
+            raise MeasurementPlanError(f"samples[{index}] has an unsupported Quantitation sample role")
+        if role == "unknown":
+            if "concentration" in sample:
+                raise MeasurementPlanError("An unknown sample must not include a known concentration")
+            unknown_count += 1
+            quantitation_rows.append({"SampleType": 1})
+            continue
+        if unknown_count:
+            raise MeasurementPlanError("Quantitation standards must be scheduled before unknown samples")
+        concentration = sample.get("concentration")
+        if (isinstance(concentration, bool) or not isinstance(concentration, (int, float))
+                or not math.isfinite(concentration) or not 0 <= concentration <= 1_000_000):
+            raise MeasurementPlanError("Quantitation standards need valid known concentrations")
+        known_concentrations.add(float(concentration))
+        quantitation_rows.append({"SampleType": 2, "Concentration": concentration})
     batch_directory = student_batch_directory(
         settings.data_dir,
         normalized_batch_id,
@@ -706,6 +736,17 @@ def build_uvvis_sample_batch_plan(
                 },
             }
         )
+
+    if selected_mode == "quantitation":
+        for sample, metadata in zip(sample_plans, quantitation_rows, strict=True):
+            sample["labsolutions_run_inputs"]["quantitation_row"] = metadata
+        measurement["quantitation_batch"] = {
+            "data_file": str(batch_directory / "quantitation.vqud"),
+            "standards": len(quantitation_rows) - unknown_count,
+            "unknowns": unknown_count,
+            "distinct_concentrations": len(known_concentrations),
+            "calibration_inputs_complete": len(known_concentrations) >= 2 and unknown_count > 0,
+        }
 
     try:
         validate_batch_paths({"batch_directory": str(batch_directory), "samples": sample_plans})
@@ -1766,6 +1807,31 @@ def create_mcp_server(
         annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True,openWorldHint=False), structured_output=True)
     def cancel_uvvis_wait(student_id: str, session_id: str) -> dict[str, Any]:
         return cancel_wait(student_id=student_id,session_id=session_id)
+
+    @server.tool(name="unlock_idle_uvvis_reservation",
+        description="Explicitly clear an idle reservation after operator confirmation; refuses active or uncertain measurements.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+        structured_output=True)
+    def unlock_idle_uvvis_reservation(student_id: str, session_id: str, expected_version: int,
+                                      confirmed: bool = False) -> dict[str, Any]:
+        from .unlock import unlock_idle
+        return unlock_idle(batch_controller(load_settings(resolved_config)), student_id=student_id,
+                           session_id=session_id, expected_version=expected_version, confirmed=confirmed)
+
+    @server.tool(name="set_uvvis_batch_paused",
+        description="Explicitly pause and release, or resume an owned paused batch after reacquiring its instrument. Preserves completed samples; never measures.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+        structured_output=True)
+    def set_uvvis_batch_paused(action: str, batch_id: str, student_id: str,
+            session_id: str, experiment_name: str, expected_updated_at: str,
+            instrument_job_id: str, lease_id: str, fencing_token: str,
+            request_id: str, idempotency_key: str, confirmed: bool = False) -> dict[str, Any]:
+        from .pause import transition
+        return transition(batch_controller(load_settings(resolved_config)), action=action,
+            batch_id=batch_id, student_id=student_id, session_id=session_id,
+            experiment_name=experiment_name, expected_updated_at=expected_updated_at,
+            confirmed=confirmed, instrument_job_id=instrument_job_id, lease_id=lease_id,
+            fencing_token=fencing_token, request_id=request_id, idempotency_key=idempotency_key)
 
     return server
 

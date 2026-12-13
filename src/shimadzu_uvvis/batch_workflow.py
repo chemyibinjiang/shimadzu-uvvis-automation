@@ -22,11 +22,13 @@ from .locking import FileLockTimeoutError, InterProcessFileLock
 from .results import (
     PhotometricResultError,
     SpectrumResultError,
+    TimeCourseResultError,
     build_photometric_result,
     build_spectrum_result,
     build_time_course_result,
     normalize_photometric_data_file,
     normalize_spectrum_data_file,
+    parse_time_course_data_file,
 )
 from .runtime_manager import (
     LabSolutionsRuntimeManager,
@@ -39,7 +41,7 @@ from .storage_paths import existing_batch_directories, student_batch_directory
 _BATCH_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+\Z")
 _WAITING_STATES = {"WAITING_FOR_BLANK", "WAITING_FOR_SAMPLE"}
 _TERMINAL_STATES = {"COMPLETED", "ABORTED", "FAILED"}
-_MODE_SWITCH_SOURCE_STATES = {"COMPLETED", "ABORTED"}
+_MODE_SWITCH_SOURCE_STATES = {"COMPLETED", "ABORTED", "PAUSED"}
 
 
 class SpectrumBatchError(RuntimeError):
@@ -260,7 +262,7 @@ class SpectrumBatchController:
         if (
             allow_missing_terminal
             and not manifest_path.is_file()
-            and record.get("batch_state") in _MODE_SWITCH_SOURCE_STATES
+            and record.get("batch_state") in {"COMPLETED", "ABORTED"}
         ):
             return None
         manifest = self._read_json(manifest_path)
@@ -325,7 +327,7 @@ class SpectrumBatchController:
         if batch_state not in _MODE_SWITCH_SOURCE_STATES:
             raise SpectrumBatchError(
                 "cannot switch UV-Vis mode until the previous batch is exactly "
-                "COMPLETED or ABORTED; "
+                "COMPLETED, ABORTED or PAUSED; "
                 f"current state is {batch_state!r}"
             )
         previous_manifest = self._runtime_manifest(
@@ -343,7 +345,7 @@ class SpectrumBatchController:
                 or manifest_state not in _MODE_SWITCH_SOURCE_STATES
             ):
                 raise SpectrumBatchError(
-                    "previous UV-Vis batch manifest must be exactly COMPLETED or ABORTED "
+                    "previous UV-Vis batch manifest must be exactly COMPLETED, ABORTED or PAUSED "
                     "before switching modes"
                 )
 
@@ -847,6 +849,12 @@ class SpectrumBatchController:
         """Every sample must use the completed baseline for this exact method/reference."""
         baseline = manifest.get("baseline") or {}
         record = baseline.get("record") or {}
+        if (manifest.get("request") or {}).get("signal_type") == "energy":
+            if (baseline.get("status") != "COMPLETED" or record.get("reference_placement_only") is not True
+                    or record.get("reference_name") != manifest["reference_name"]
+                    or record.get("method_sha256s") != manifest["method_sha256s"]):
+                raise SpectrumBatchError("energy spectrum requires confirmation of the reference for this exact method")
+            return
         if baseline.get("status") not in {"COMPLETED", "REUSED"} or not record.get("completed_at_utc"):
             raise SpectrumBatchError("sample measurement requires a completed baseline record")
         current = self._reusable_baseline(mode=manifest["mode"], methods=methods,
@@ -890,6 +898,10 @@ class SpectrumBatchController:
                 )
                 baseline_policy = requested_baseline_policy
                 reference_name = str(plan["reference"]["name"])
+                if plan["measurement_plan"]["request"].get("signal_type") in {"energy", "transmittance"} and (
+                    mode != "spectrum" or baseline_policy != "new"
+                ):
+                    raise SpectrumBatchError("energy and transmittance require a dedicated Spectrum method and a new reference confirmation")
                 reused_baseline: dict[str, Any] | None = None
                 baseline_reuse_rejected_reason: str | None = None
                 baseline_reuse_rejected_detail: str | None = None
@@ -1055,7 +1067,7 @@ class SpectrumBatchController:
                 client = self._client(mode)
                 try:
                     with client.workflow_session():
-                        if (
+                        if mode == "time_course" or (
                             self.settings.connect_before_run
                             and not self.settings.runtime.enabled
                         ):
@@ -1195,8 +1207,19 @@ class SpectrumBatchController:
                     experiment_name=experiment_name,
                     session_id=session_id,
                 )
-                self._require_active(manifest)
-                if manifest.get("state") != "WAITING_FOR_BLANK":
+                failure = manifest.get("last_error") or {}
+                recover_connection = (
+                    manifest.get("mode") == "time_course" and manifest.get("state") == "FAILED"
+                    and failure.get("operation") == "correct_baseline"
+                    and (failure.get("feedback") or {}).get("return_code") == -3001
+                    and (manifest.get("baseline") or {}).get("status") == "PENDING"
+                    and all(s.get("status") == "PENDING" for s in manifest["samples"])
+                )
+                if recover_connection:
+                    self._ensure_no_active_batch(manifest)
+                else:
+                    self._require_active(manifest)
+                if manifest.get("state") != "WAITING_FOR_BLANK" and not recover_connection:
                     raise SpectrumBatchError(
                         "baseline correction requires state WAITING_FOR_BLANK; "
                         f"current state is {manifest.get('state')}"
@@ -1204,8 +1227,23 @@ class SpectrumBatchController:
                 methods = self._validate_methods(manifest)
                 mode = str(manifest["mode"])
                 runtime_manager = self._runtime_manager(mode)
-                runtime_ready = runtime_manager.ensure_ready(allow_reconfigure=False)
+                resuming = bool(manifest.get("resume_requires_runtime_prepare"))
+                if resuming:
+                    self._prepare_mode_transition(mode)
+                runtime_ready = runtime_manager.ensure_ready(allow_reconfigure=resuming)
+                manifest.pop("resume_requires_runtime_prepare", None)
                 manifest["runtime"] = self._runtime_record(runtime_ready)
+                if (manifest.get("request") or {}).get("signal_type") == "energy":
+                    manifest["baseline"] = {"policy": "new", "status": "COMPLETED", "record": {
+                        "reference_placement_only": True, "reference_name": manifest["reference_name"],
+                        "method_sha256s": manifest["method_sha256s"], "runtime_process_id": runtime_ready.process_id,
+                        "completed_at_utc": _utc_now(),
+                    }}
+                    manifest["state"] = "WAITING_FOR_SAMPLE"
+                    manifest["events"].append({"type": "energy_reference_placement_confirmed", "at_utc": _utc_now()})
+                    self._write_manifest(manifest)
+                    self._set_active(manifest)
+                    return self._status(manifest)
                 self._append_feedback(
                     manifest,
                     runtime_ready.feedback,
@@ -1222,6 +1260,17 @@ class SpectrumBatchController:
                 correction_completed = False
                 try:
                     with client.workflow_session():
+                        if recover_connection:
+                            try:
+                                connected = client.send_command(1)
+                            except LabSolutionsCommandError as exc:
+                                if exc.feedback.return_code != -3002:
+                                    raise
+                                connected = exc.feedback
+                            self._append_feedback(manifest, connected, phase="baseline_correction:reconnect")
+                            loaded = client.send_command(400, ParameterFileName=methods[0])
+                            self._append_feedback(manifest, loaded, phase="baseline_correction:method_reload")
+                            runtime_manager.dismiss_parameter_change_baseline_prompt(wait_seconds=min(2.0, self.settings.runtime.ui_timeout_seconds))
                         if (manifest.get("preparation") or {}).get("close_before_reload"):
                             if runtime_ready.process_id != manifest["preparation"].get("runtime_process_id"):
                                 raise SpectrumBatchError("runtime changed before closing unsaved preparation; reconcile first")
@@ -1236,7 +1285,7 @@ class SpectrumBatchController:
                                 feedback = client.send_command(300, ParameterFileName=methods[0], DataFileName=target)
                                 manifest["preparation"] = {"method_file": str(methods[0]), "data_file": str(target), "status": "OPEN"}
                             else:
-                                feedback = client.send_command(100, ParameterFileName=methods[0])
+                                feedback = client.send_command(400 if mode == "time_course" else 100, ParameterFileName=methods[0])
                                 manifest["preparation"] = {"status": "OPEN"}
                             self._append_feedback(manifest, feedback, phase="baseline_correction:operator_reload")
                         try:
@@ -1342,6 +1391,7 @@ class SpectrumBatchController:
                     "completed_at_utc": _utc_now(),
                 }
                 write_json_atomic(self.baseline_path, baseline)
+                manifest["last_error"] = None
                 manifest["baseline"] = {
                     "policy": "new",
                     "status": "COMPLETED",
@@ -1436,6 +1486,9 @@ class SpectrumBatchController:
         self._append_feedback(manifest, feedback, phase=f"sample:{sample_id}")
         self._wait_for_stable_file(raw_path)
         request = manifest["request"]
+        if request.get("signal_type") in {"energy", "transmittance"}:
+            return [{"segment_index": 1, "sample_id": sample_id, "raw_data": _file_metadata(raw_path),
+                     "export_source": str(raw_path), "result_source_kind": "labsolutions_native_signal_vspd"}]
         normalized = Path(str(sample["paths"]["export_directory"])) / f"{sample_id}.csv"
         try:
             normalize_spectrum_data_file(
@@ -1626,6 +1679,17 @@ class SpectrumBatchController:
             phase=f"sample:{sample_id}",
         )
         self._wait_for_stable_file(raw_path)
+        request = manifest["request"]
+        args = {key: float(request[key]) for key in ("wavelength_nm", "interval_seconds", "duration_seconds")}
+        try:
+            parse_time_course_data_file(raw_path, **args)
+        except TimeCourseResultError:
+            pass
+        else:
+            metadata = _file_metadata(raw_path)
+            return [{"segment_index": 1, "sample_id": sample_id, "raw_data": metadata, "export": metadata,
+                     "export_source": str(raw_path), "result_source_kind": "labsolutions_native_time_course_vtmd",
+                     "measurement_timeout_seconds": measurement_timeout}]
         assert self.settings.export_dir is not None
         export_source = client.wait_for_export(
             self.settings.export_dir,
@@ -1666,11 +1730,16 @@ class SpectrumBatchController:
         sample["segments"] = segment_records
         if mode == "spectrum":
             sample["raw_data"] = segment_records[0]["raw_data"]
-            sample["export"] = segment_records[0]["export"]
             sample["export_source"] = segment_records[0]["export_source"]
             request = manifest["request"]
+            signal = request.get("signal_type", "absorbance")
+            if signal in {"energy", "transmittance"}:
+                source = Path(str(segment_records[0]["export_source"]))
+            else:
+                sample["export"] = segment_records[0]["export"]
+                source = Path(str(segment_records[0]["export"]["path"]))
             sample["result"] = build_spectrum_result(
-                export_file=Path(str(segment_records[0]["export"]["path"])),
+                export_file=source,
                 lower_nm=float(request["lower_nm"]),
                 upper_nm=float(request["upper_nm"]),
                 step_nm=float(request["step_nm"]),
@@ -1680,6 +1749,7 @@ class SpectrumBatchController:
                 batch_id=str(manifest["batch_id"]),
                 sample_id=sample_id,
                 publish_root=self.settings.result_dir,
+                signal_type=signal,
             )
             return
 
@@ -2055,6 +2125,38 @@ class SpectrumBatchController:
             raise SpectrumBatchError(
                 "another process is changing the UV-Vis batch state"
             ) from exc
+
+    def recover_time_course_result(self, batch_id: str, *, student_id: str,
+                                   experiment_name: str, session_id: str) -> dict[str, Any]:
+        """Finish export of a recorded successful Time Course acquisition without hardware."""
+        with self._lock():
+            manifest = self._read_json(self._manifest_path(batch_id))
+            self._validate_batch_owner(manifest, student_id=student_id, experiment_name=experiment_name, session_id=session_id)
+            self._require_active(manifest)
+            if manifest.get("mode") != "time_course" or manifest.get("state") != "RECOVERY_REQUIRED":
+                raise SpectrumBatchError("Time Course export recovery requires an idle, failed export")
+            self._validate_methods(manifest)
+            index = int(manifest["next_sample_index"])
+            sample = manifest["samples"][index]
+            sample_id = str(sample["sample_id"])
+            error = manifest.get("last_error") or {}
+            if (error.get("operation") != f"measure:{sample_id}" or error.get("type") != "LabSolutionsTimeoutError"
+                    or "waiting for a stable export" not in str(error.get("message", ""))):
+                raise SpectrumBatchError("No confirmed Time Course export timeout for the current sample")
+            if not any(command.get("command") == 411 and command.get("return_code") == 0
+                       and command.get("phase") == f"sample:{sample_id}" for command in manifest.get("commands", [])):
+                raise SpectrumBatchError("No recorded successful Time Course acquisition")
+            raw = Path(sample["paths"]["raw_data_file"]).resolve()
+            if not raw.is_relative_to(self.data_dir.resolve()) or not raw.is_file():
+                raise SpectrumBatchError("The original Time Course data file is missing")
+            evidence = _file_metadata(raw)
+            segment = {"segment_index": 1, "sample_id": sample_id, "raw_data": evidence, "export": evidence,
+                       "export_source": str(raw), "result_source_kind": "labsolutions_native_time_course_vtmd"}
+            self._build_sample_result(manifest=manifest, sample=sample, segment_records=[segment], mode="time_course", sample_id=sample_id)
+            manifest.setdefault("recovery_history", []).append(dict(error))
+            manifest["last_error"] = None
+            return self._complete_sample(manifest=manifest, sample=sample, index=index, sample_id=sample_id,
+                                         event_type="sample_result_recovered_from_vtmd")
 
     def recover_photometric_saved_result(
         self, batch_id: str, *, student_id: str, experiment_name: str, session_id: str
@@ -2909,6 +3011,8 @@ class SpectrumBatchController:
             next_action = "none_batch_completed"
         elif state == "ABORTED":
             next_action = "none_batch_aborted"
+        elif state == "PAUSED":
+            next_action = "reacquire_instrument_then_resume_batch"
         elif state == "FAILED":
             next_action = "fix_rejected_command_then_start_new_batch"
         else:

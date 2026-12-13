@@ -7,6 +7,7 @@ from pathlib import Path
 from shimadzu_uvvis.storage_paths import student_storage_key
 
 from shimadzu_uvvis.configuration import load_settings
+from shimadzu_uvvis.measurements import MeasurementPlanError
 from shimadzu_uvvis.mcp_server import (
     build_uvvis_measurement_plan,
     build_uvvis_sample_batch_plan,
@@ -679,6 +680,22 @@ scan_speed_nm_per_min = 600.0
                         plan["samples"][0]["paths"]["raw_data_file"].endswith(extension)
                     )
 
+    def test_quantitation_plans_known_standards_before_unknowns_without_enabling_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config, _ = self._fixture(Path(temporary_directory))
+            settings = load_settings(config)
+            standards = [dict(sample_name=f"Standard {i}", sample_id=f"std_{i}", sample_role="standard", concentration=value)
+                         for i, value in enumerate((1.0, 3.0), 1)]
+            unknown = dict(sample_name="Unknown", sample_id="unknown")
+            options = dict(batch_id="quant_plan", reference_name="blank", mode="quantitation", wavelength_nm=520)
+            result = build_uvvis_sample_batch_plan(settings, samples=[*standards, unknown], **options)
+            assert result["measurement_plan"]["quantitation_batch"]["calibration_inputs_complete"]
+            assert [row["labsolutions_run_inputs"]["quantitation_row"] for row in result["samples"]] == [
+                {"SampleType": 2, "Concentration": 1.0}, {"SampleType": 2, "Concentration": 3.0}, {"SampleType": 1}]
+            assert not result["execution_readiness"]["ready"]
+            with self.assertRaisesRegex(MeasurementPlanError, "before unknown"):
+                build_uvvis_sample_batch_plan(settings, samples=[unknown, *standards], **options)
+
     def test_sample_batch_rejects_duplicate_and_invalid_ids(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -831,6 +848,12 @@ scan_speed_nm_per_min = 600.0
                         ],
                         command_numbers,
                     )
+                    if mode == "quantitation":
+                        acquisition = next(
+                            command for command in plan["labsolutions_command_plan"]
+                            if command["command"] == 211
+                        )
+                        self.assertEqual(acquisition["parameters"], {})
 
     def test_existing_verified_time_course_method_makes_execution_ready(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

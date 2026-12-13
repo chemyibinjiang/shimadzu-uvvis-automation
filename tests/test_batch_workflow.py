@@ -867,7 +867,7 @@ directory = "{(root / "outputs").as_posix()}"
             self.assertEqual(completed["state"], "COMPLETED")
             self.assertEqual(
                 [command for command, _ in fake.commands],
-                [400, 21, 410, 411],
+                [1, 400, 21, 410, 411],
             )
             command_411 = fake.commands[-1][1]
             self.assertGreaterEqual(float(command_411["timeout"]), 2160.0)
@@ -1594,7 +1594,7 @@ directory = "{(root / "outputs").as_posix()}"
             started = controller.start(plan, execution_confirmed=True)
 
             switch_events = events[event_count_before_switch:]
-            self.assertNotIn(("command", 1), switch_events)
+            self.assertLess(switch_events.index(("command", 1)), switch_events.index(("command", 400)))
             self.assertLess(
                 switch_events.index(("command", 2)),
                 switch_events.index(("runtime_ready", True)),

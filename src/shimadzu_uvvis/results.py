@@ -434,7 +434,7 @@ def parse_spectrum_data_file(
             y_data = compound.openstream(y_name).read()
     except SpectrumResultError:
         raise
-    except (OSError, olefile.OleFileError) as exc:
+    except OSError as exc:
         raise SpectrumResultError(
             f"cannot read Spectrum data file {path}: {exc}"
         ) from exc
@@ -638,7 +638,7 @@ def parse_photometric_data_file(
                 )
     except PhotometricResultError:
         raise
-    except (OSError, olefile.OleFileError) as exc:
+    except OSError as exc:
         raise PhotometricResultError(
             f"cannot read Photometric data file {path}: {exc}"
         ) from exc
@@ -650,14 +650,14 @@ def parse_photometric_data_file(
     return [AbsorbancePoint(wavelength, values[wavelength]) for wavelength in expected]
 
 
-def _write_csv(path: Path, points: Sequence[AbsorbancePoint]) -> None:
+def _write_csv(path: Path, points: Sequence[AbsorbancePoint], *, value_key: str = "absorbance") -> None:
     path = local_io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = atomic_temporary(path)
     try:
         with temporary.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["wavelength_nm", "absorbance"])
+            writer.writerow(["wavelength_nm", value_key])
             for point in points:
                 writer.writerow(
                     [f"{point.wavelength_nm:g}", f"{point.absorbance:.12g}"]
@@ -732,6 +732,7 @@ def _line(
 
 
 _PLOT_FONT: dict[str, tuple[str, ...]] = {
+    "%": ("11001", "11001", "00010", "00100", "01000", "10011", "10011"),
     " ": ("00000",) * 7,
     "(": ("00110", "01000", "10000", "10000", "10000", "01000", "00110"),
     ")": ("01100", "00010", "00001", "00001", "00001", "00010", "01100"),
@@ -879,6 +880,7 @@ def write_spectrum_png(
     points: Sequence[AbsorbancePoint],
     *,
     x_axis_label: str = "WAVELENGTH (NM)",
+    y_axis_label: str = "ABSORBANCE",
 ) -> None:
     """Render a stable 1000x600 line plot using only the standard library."""
 
@@ -968,7 +970,6 @@ def write_spectrum_png(
         label_color,
         scale=2,
     )
-    y_axis_label = "ABSORBANCE"
     y_label_width, y_label_height = _text_size(y_axis_label, scale=2, vertical=True)
     _draw_text(
         pixels,
@@ -1132,28 +1133,37 @@ def _build_result_bundle(
     sample_id: str,
     publish_root: Path | None,
     request: dict[str, float] | None = None,
+    signal_type: str = "absorbance",
 ) -> dict[str, object]:
     if not points:
         raise RuntimeError("cannot build an empty UV-Vis result")
     maximum = max(points, key=lambda point: point.absorbance)
-    _write_csv(csv_file, points)
+    value_key, y_label, peak_key = {
+        "absorbance": ("absorbance", "ABSORBANCE", "maximum_absorbance"),
+        "energy": ("energy_instrument_units", "ENERGY (INSTRUMENT UNITS)", "maximum_energy"),
+        "transmittance": ("transmittance_percent", "TRANSMITTANCE (%)", "maximum_transmittance"),
+    }[signal_type]
+    _write_csv(csv_file, points, value_key=value_key)
     payload: dict[str, object] = {
         "schema_version": 1,
         "mode": mode,
         "batch_id": batch_id,
         "sample_id": sample_id,
         "point_count": len(points),
-        "maximum_absorbance": maximum.as_dict(),
         "points": [point.as_dict() for point in points],
         "source_exports": [str(path) for path in source_exports],
         "csv_file": str(csv_file),
         "json_file": str(json_file),
         "png_file": str(png_file),
     }
+    if signal_type != "absorbance":
+        payload.update(signal_type=signal_type,
+                       points=[{"wavelength_nm": point.wavelength_nm, value_key: point.absorbance} for point in points])
+    payload[peak_key] = {"wavelength_nm": maximum.wavelength_nm, value_key: maximum.absorbance}
     if request is not None:
         payload["request"] = request
     write_json_atomic(json_file, payload)
-    write_spectrum_png(png_file, points)
+    write_spectrum_png(png_file, points, y_axis_label=y_label)
 
     published: dict[str, str] | None = None
     if publish_root is not None:
@@ -1191,10 +1201,14 @@ def build_spectrum_result(
     batch_id: str,
     sample_id: str,
     publish_root: Path | None,
+    signal_type: str = "absorbance",
 ) -> dict[str, object]:
     """Verify one Spectrum export and create the standard AI-facing result bundle."""
 
-    points = parse_spectrum_export(
+    if signal_type not in {"absorbance", "energy", "transmittance"}:
+        raise SpectrumResultError(f"unsupported Spectrum result signal: {signal_type}")
+    loader = parse_spectrum_export if signal_type == "absorbance" else parse_spectrum_data_file
+    points = loader(
         export_file,
         lower_nm=lower_nm,
         upper_nm=upper_nm,
@@ -1210,6 +1224,7 @@ def build_spectrum_result(
         batch_id=batch_id,
         sample_id=sample_id,
         publish_root=publish_root,
+        signal_type=signal_type,
         request={
             "lower_nm": float(lower_nm),
             "upper_nm": float(upper_nm),
@@ -1272,11 +1287,11 @@ def build_time_course_result(
 ) -> dict[str, object]:
     """Verify a Time Course export and create an AI-facing kinetics bundle."""
 
-    points = parse_time_course_export(
-        export_file,
-        interval_seconds=interval_seconds,
-        duration_seconds=duration_seconds,
-    )
+    if export_file.suffix.lower() == '.vtmd':
+        points = parse_time_course_data_file(export_file, wavelength_nm=wavelength_nm,
+                                            interval_seconds=interval_seconds, duration_seconds=duration_seconds)
+    else:
+        points = parse_time_course_export(export_file, interval_seconds=interval_seconds, duration_seconds=duration_seconds)
     _write_time_course_csv(csv_file, points)
     write_time_course_png(png_file, points)
     record_rows = [point.as_dict() for point in points]
@@ -1322,3 +1337,29 @@ def build_time_course_result(
     payload["published"] = published
     write_json_atomic(json_file, payload)
     return payload
+
+
+def parse_time_course_data_file(path: Path, *, wavelength_nm: float, interval_seconds: float,
+                                duration_seconds: float) -> list[TimeCoursePoint]:
+    """Read the two double arrays in a single-channel LabSolutions VTMD."""
+    expected = _time_course_grid(interval_seconds, duration_seconds)
+    dataset = ['DataStg1', 'DataSetGroup', 'DataSet1']
+    try:
+        with olefile.OleFileIO(str(path)) as compound:
+            stream = compound.openstream(dataset + ['DataArrayStm']).read()
+            method = compound.openstream(dataset + ['MethodOcxStg', 'WaveLengthParametersStream']).read()
+    except OSError as exc:
+        raise TimeCourseResultError(f'cannot read native Time Course streams: {exc}') from exc
+    if len(method) != 8 or len(stream) < 8:
+        raise TimeCourseResultError('native Time Course metadata is incomplete')
+    method_wave, method_duration = struct.unpack('<2f', method)
+    if not math.isclose(method_wave, wavelength_nm, abs_tol=1e-4) or not math.isclose(method_duration, duration_seconds, abs_tol=1e-4):
+        raise TimeCourseResultError('native Time Course method settings differ from the batch')
+    columns, count = struct.unpack_from('<II', stream)
+    if columns != 2 or count != len(expected) or len(stream) != 8 + 16 * count:
+        raise TimeCourseResultError('native Time Course data dimensions differ from the batch')
+    times = struct.unpack_from(f'<{count}d', stream, 8)
+    values = struct.unpack_from(f'<{count}d', stream, 8 + 8 * count)
+    if not all(math.isfinite(value) for value in (*times, *values)):
+        raise TimeCourseResultError('native Time Course arrays contain a nonfinite value')
+    return _validated_time_course_points(list(zip(times, values, strict=True)), expected)

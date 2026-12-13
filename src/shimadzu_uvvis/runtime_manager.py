@@ -33,7 +33,7 @@ _MODE_TITLE_MARKERS: dict[MeasurementMode, tuple[str, ...]] = {
     "spectrum": ("光谱测定", "光谱", "spectrum"),
     "photometric": ("光度测定", "photometric"),
     "quantitation": ("定量测定", "quantitation"),
-    "time_course": ("时间程序测定", "time course"),
+    "time_course": ("时间程序", "time course"),
 }
 
 
